@@ -6,9 +6,9 @@ const now=Date.now(),news={sources:{}}
 const c={...defaults,who:0,group:3}
 const row=(id,stars,ctx=c)=>({id,stars,c:ctx,ai:[],at:now})
 const get=(id,h,ctx=c,f=news)=>rank(ctx,h,f,now).find(x=>x.p.id===id)
-test('62 unique choices with consistent budgets and contexts',()=>{
- assert.equal(new Set(catalog.map(x=>x.n)).size,62)
- for(const p of catalog)assert.ok(p.t>0&&p.b>=0&&p.w.length&&questions[p.q])
+test('expanded unique choices with consistent budgets and contexts',()=>{
+ assert.equal(new Set(catalog.map(x=>x.n)).size,catalog.length);assert.ok(catalog.length>=200)
+ for(const p of catalog)assert.ok(p.t>0&&p.b>=0&&p.w.length&&(p.q===-1||questions[p.q]))
 })
 test('Korean phrases, amounts, duration, constraints',()=>{
  for(const [s,expected] of [
@@ -119,4 +119,74 @@ test('public video page, playback, seeking and invalid ranges',async()=>{
   assert.deepEqual(Buffer.from(await part.arrayBuffer()),mp4.subarray(a,b))
  }
  assert.equal((await request('bytes=99999999-')).status,416)
+})
+
+import {interpret,solve} from '../src/model.mjs'
+const rec=(s,e=[])=>solve(interpret(s),e,news)
+test('meal requests never fall back to films, respect negatives and cap',()=>{
+ const items=rec('강남역 혼밥 1만원 이하 따뜻한 국물, 매운 음식 말고').list
+ assert.ok(items.length>=3)
+ assert.ok(items.every(({p})=>p.g===4&&p.b<=10000&&p.labels.includes('국물')&&!p.labels.includes('매운')))
+ assert.equal(items[0].p.n,'맑은 콩나물국밥')
+ assert.ok(rec('강남역 혼밥 1만원').list.every(({p})=>p.g===4&&p.w.includes(0)))
+})
+test('meal constraints and alternatives',()=>{
+ for(const [s,k] of [['야식 배달','배달'],['퇴근 후 혼자 맵지 않은 일식','일식'],['비건 음식','비건'],['로제 파스타','로제'],['오늘 점심 한식','한식'],['집에서 해먹을 요리','요리']]){
+  const a=rec(s).list;assert.ok(a.length&&a.every(r=>r.p.labels.includes(k)),s)
+ }
+ const a=rec('저녁 치킨이나 피자').list
+ assert.ok(a.some(r=>r.p.tag==='치킨')&&a.some(r=>r.p.labels.includes('피자')))
+ assert.ok(rec('치킨 말고 피자').list.every(r=>r.p.labels.includes('피자')))
+})
+test('division of total vs individual costs and decimal money',()=>{
+ for(const [s,n] of [['2인 총 5만원',25000],['3명이서 2만원씩',20000],['친구랑 1인당 1.5만원',15000],['둘이 합쳐 45,000원',22500]])assert.equal(interpret(s+' 데이트 코스').money,n,s)
+})
+test('Seongsu itinerary with timeline, single replacement and pinned neighbors',()=>{
+ const ctx=interpret('오후 2시부터 성수에서 서울숲 산책하고 파스타에 카페까지 둘이 총 5만원 3시간 데이트 코스')
+ assert.equal(ctx.start,840)
+ const res=solve(ctx,[],news)
+ assert.deepEqual(res.plan.map(r=>r.p.g),[2,4,5])
+ assert.ok(res.cost*2<=50000&&res.mins<=180)
+ assert.equal(res.mins,res.plan.reduce((a,r)=>a+r.p.t,30))
+ const [a,b,d]=res.plan.map(r=>r.p.id)
+ const changed=solve(ctx,[],news,[a,null,d],[b])
+ assert.ok(changed.cost*2<=50000&&changed.mins<=180)
+ assert.equal(changed.plan[0].p.id,a);assert.equal(changed.plan[2].p.id,d);assert.notEqual(changed.plan[1].p.id,b)
+})
+test('order, repeated activities and no surprise detours in the rain',()=>{
+ const bus=rec('친구랑 부산 해운대 바다 산책 후 카페 갔다가 저녁 먹는 코스')
+ assert.deepEqual(bus.plan.map(r=>r.p.g),[2,5,4]);assert.equal(bus.plan[0].p.n,'해운대')
+ const rainy=rec('성수 실내 데이트 코스 비 오는 날 3시간 둘이 5만원')
+ assert.ok(rainy.plan.length&&rainy.plan.every(({p})=>!p.outside&&!p.home))
+ const arts=rec('종로에서 전시 보고 파스타 먹고 산책하는 데이트')
+ assert.equal(arts.plan.length,3);assert.ok(arts.plan[0].p.labels.includes('전시'));assert.ok(arts.plan[2].p.labels.includes('산책'))
+})
+test('separate themes and unknown, no fake fallback',()=>{
+ for(const [s,g] of [['직장 동료 생일선물 2만원',6],['추리 소설 추천',8],['집에서 영화',3],['노트북 작업할 조용한 카페',5],['반전 있는 스릴러 영화',3],['부모님 집들이 선물',6]]){
+  const a=rec(s).list;assert.ok(a.length&&a.every(r=>r.p.g===g),s)
+ }
+ assert.equal(rec('알수없는문구').list.length,0)
+ assert.equal(rec('알레르기 있는 사람 음식 추천').list.length,0)
+ assert.equal(rec('둘이 총 1만원 파스타 먹고 카페 코스').plan.length,0)
+})
+test('learning from meal feedback generalizes across similar menus',()=>{
+ const ctx=interpret('한식 혼밥'),before=solve(ctx,[],news).list
+ const a=before[0],review=row(a.p.id,1,ctx)
+ const after=solve(ctx,[review],news).list
+ assert.notEqual(a.p.id,after[0].p.id)
+ assert.ok(after.find(x=>x.p.id===a.p.id).score<a.score)
+ assert.ok(after.some(x=>x.p.id!==a.p.id&&x.parts.경험<0))
+})
+test('all curated prompts land on relevant options',()=>{
+ for(const q of ['강남역 근처 혼밥, 만원 이하 매운 음식 말고 따뜻한 국물','오후 2시부터 성수에서 서울숲 산책하고 파스타에 카페까지 둘이 총 5만원 데이트 코스','친구와 부산 해운대 바다 산책 후 점심 먹고 오션뷰 카페 가는 당일치기 코스','직장 동료 생일 선물, 1인 2만원 이하','홍대에서 혼자 노트북 작업하기 좋은 조용한 카페','비 오는 주말에 친구랑 실내 공방 1인 4만원','혼자 집에서 2시간 안에 볼 수 있는 스릴러 영화','혼자 30분 안에 할 수 있는 무료 운동']){
+  const r=rec(q);assert.ok((r.plan||r.list).length,q)
+ }
+})
+test('new feed supports brand references independent of menu scores',async()=>{
+ const rows=[6,7,8].map(q=>({week_start:'2026-12-27',question:{slug:questions[q][0]},models:[{model_id:'1',name:'one'},{model_id:'2',name:'two'}],responses:['1','2'].map(model_id=>({model_id,status:'ok',entities:[{name:'example'}]}))}))
+ const d=digest(rows)
+ for(const k of [6,7,8])assert.equal(d.brands[k][0].mentions.length,2)
+ assert.deepEqual(d.sources,{})
+ const r=await worker.fetch(new Request('https://test.site/weekly-v4.json'))
+ assert.equal(r.status,200)
 })
